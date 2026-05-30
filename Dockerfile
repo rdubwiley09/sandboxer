@@ -1,4 +1,4 @@
-# Multi-architecture development container with uv, bun, golang, claude-code, and opencode
+# Multi-architecture development container with uv, bun, golang, claude-code, opencode, and herdr
 # Supports amd64 and arm64 architectures
 
 FROM ubuntu:24.04
@@ -95,6 +95,9 @@ RUN curl -fsSL https://claude.ai/install.sh | bash
 
 # Install OpenCode (longer timeout as it compiles from source)
 RUN curl -fsSL --connect-timeout 60 --max-time 300 https://opencode.ai/install | bash
+
+# Install herdr (terminal-native agent multiplexer)
+RUN curl -fsSL https://herdr.dev/install.sh | sh
 
 # Install lazygit (recommended for LazyVim)
 RUN LAZYGIT_VERSION=$(curl -s "https://api.github.com/repos/jesseduffield/lazygit/releases/latest" | grep -Po '"tag_name": "v\K[^"]*') \
