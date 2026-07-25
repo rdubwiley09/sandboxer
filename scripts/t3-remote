@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# Serve T3 Code (https://github.com/pingdotgg/t3code) on your tailnet.
+#
+# Joins the tailnet if needed, then starts `t3 serve` with flags that match the
+# tailscaled networking mode. Because each sandbox is its own tailnet node with
+# its own address, several sandboxes can serve port 3773 at once with no host
+# port mapping and no conflicts.
+#
+# Extra arguments are passed through to `t3 serve`, so `t3-remote --port 4000`
+# works. Set T3_PORT to change the port without passing a flag.
+set -euo pipefail
+
+PORT="${T3_PORT:-3773}"
+
+# Honour a --port in the passed-through arguments rather than passing --port
+# twice, so the port reported below always matches the one t3 binds.
+port_args=(--port "$PORT")
+prev=""
+for arg in "$@"; do
+    case "$prev" in
+        --port) PORT="$arg"; port_args=() ;;
+    esac
+    case "$arg" in
+        --port=*) PORT="${arg#--port=}"; port_args=() ;;
+    esac
+    prev="$arg"
+done
+
+if ! tailscale status >/dev/null 2>&1; then
+    ts-up
+fi
+
+mode="$(cat /run/tailscale-mode 2>/dev/null || echo userspace)"
+ip4="$(tailscale ip -4 | head -n 1)"
+dns="$(tailscale status --json | jq -r '.Self.DNSName // ""' | sed 's/\.$//')"
+
+echo "tailnet: ${dns:-unknown} ($ip4)"
+echo
+
+# Preferred path: let t3 configure Tailscale Serve so the node gets a real HTTPS
+# endpoint. This works in both networking modes, and the hosted app at
+# https://app.t3.codes only accepts HTTPS (browser mixed-content rules).
+#
+# t3 derives its printed connection string from the bind host alone, so headless
+# output says "localhost" even when Tailscale Serve is configured. Point at the
+# HTTPS endpoint here so the URL to actually open is visible.
+if [ -n "$dns" ]; then
+    cat <<EOF
+Tailscale Serve will proxy https://$dns/ -> http://127.0.0.1:$PORT
+
+t3 prints a "Connection string: http://localhost:$PORT" below - that is expected
+and does not mean Tailscale Serve failed. To connect from another device, take the
+Token it prints and open:
+
+    https://$dns/pair#token=<TOKEN>
+
+Or, in the desktop or hosted app, enter the host and token separately:
+
+    host:  https://$dns
+    token: <TOKEN>
+
+Verify the HTTPS endpoint with: tailscale serve status
+
+EOF
+fi
+
+echo "starting: t3 serve --tailscale-serve"
+set +e
+t3 serve --tailscale-serve "${port_args[@]}" "$@"
+rc=$?
+set -e
+
+# Exit codes >= 128 mean a signal (e.g. Ctrl-C) - that is the user stopping the
+# server, not a failure worth retrying.
+if [ "$rc" -eq 0 ] || [ "$rc" -ge 128 ]; then
+    exit "$rc"
+fi
+
+echo >&2
+echo "t3 serve --tailscale-serve exited with $rc." >&2
+echo "MagicDNS and HTTPS certificates must be enabled for this tailnet." >&2
+echo "Falling back to plain HTTP." >&2
+echo >&2
+
+if [ "$mode" = kernel ]; then
+    host="$ip4"
+else
+    # In userspace-networking mode the 100.x address is not on any local
+    # interface, so binding it fails; tailscaled forwards inbound tailnet
+    # traffic to localhost instead. Bind all interfaces and reach the node by
+    # name - the pairing URL t3 prints will say 0.0.0.0, which is not usable
+    # from another device.
+    host=0.0.0.0
+    echo "Reach it at: http://${dns:-$ip4}:${PORT}" >&2
+    echo >&2
+fi
+
+exec t3 serve --host "$host" "${port_args[@]}" "$@"

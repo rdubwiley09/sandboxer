@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# Join this sandbox to your tailnet.
+#
+# There is no systemd in this image, so tailscaled is started on demand here.
+# Kernel TUN networking is preferred; when /dev/net/tun is unavailable (common
+# under rootless Podman) we fall back to userspace networking. The mode matters
+# downstream: in userspace mode the 100.x address is never assigned to a local
+# interface, so a server cannot bind to it - tailscaled forwards inbound tailnet
+# traffic to localhost instead. The chosen mode is recorded in /run/tailscale-mode
+# so t3-remote can pick matching bind flags.
+#
+# Any extra arguments are passed through to `tailscale up` (e.g. `ts-up --ssh`).
+# Set TS_AUTHKEY to authenticate non-interactively.
+set -euo pipefail
+
+SOCKET=/var/run/tailscale/tailscaled.sock
+STATE=/var/lib/tailscale/tailscaled.state
+LOG=/tmp/tailscaled.log
+MODE_FILE=/run/tailscale-mode
+
+# Succeeds only when a daemon is actually answering on the socket. --json is used
+# because plain `status` exits non-zero while logged out, which is a state we
+# still consider "running".
+daemon_ready() {
+    [ -S "$SOCKET" ] && sudo tailscale --socket="$SOCKET" status --json >/dev/null 2>&1
+}
+
+launch_daemon() {
+    sudo sh -c "nohup tailscaled --state='$STATE' --socket='$SOCKET' $* >> '$LOG' 2>&1 &"
+}
+
+wait_for_daemon() {
+    for _ in $(seq 1 20); do
+        if daemon_ready; then
+            return 0
+        fi
+        sleep 0.25
+    done
+    return 1
+}
+
+# Sets the global `mode` to the networking mode it settled on.
+start_daemon() {
+    sudo mkdir -p /var/lib/tailscale /var/run/tailscale
+
+    if [ -c /dev/net/tun ]; then
+        echo "ts-up: /dev/net/tun present, starting tailscaled with kernel networking..."
+        launch_daemon
+        if wait_for_daemon; then
+            mode=kernel
+            return 0
+        fi
+        echo "ts-up: kernel networking did not come up, falling back to userspace networking" >&2
+        echo "ts-up: see $LOG for details" >&2
+        sudo pkill -x tailscaled 2>/dev/null || true
+        sudo rm -f "$SOCKET"
+    else
+        echo "ts-up: no /dev/net/tun, starting tailscaled with userspace networking..."
+    fi
+
+    launch_daemon --tun=userspace-networking
+    if ! wait_for_daemon; then
+        echo "ts-up: tailscaled failed to start. Last log lines:" >&2
+        tail -n 20 "$LOG" >&2 || true
+        return 1
+    fi
+    mode=userspace
+}
+
+if daemon_ready; then
+    mode="$(cat "$MODE_FILE" 2>/dev/null || echo unknown)"
+    echo "ts-up: tailscaled already running (mode: $mode)"
+else
+    mode=""
+    start_daemon
+    echo "$mode" | sudo tee "$MODE_FILE" >/dev/null
+fi
+
+up_args=(
+    --operator="$(id -un)"
+    --hostname="${SANDBOXER_HOSTNAME:-$(hostname)}"
+)
+if [ -n "${TS_AUTHKEY:-}" ]; then
+    up_args+=(--authkey="$TS_AUTHKEY")
+fi
+
+# --operator is what lets the `tailscale` CLI - and anything shelling out to it,
+# such as `t3 serve --tailscale-serve` - talk to the daemon without sudo.
+sudo tailscale --socket="$SOCKET" up "${up_args[@]}" "$@"
+
+ip4="$(tailscale ip -4 2>/dev/null | head -n 1 || true)"
+dns="$(tailscale status --json 2>/dev/null | jq -r '.Self.DNSName // ""' | sed 's/\.$//')"
+
+echo
+echo "tailnet mode: $mode"
+echo "tailnet name: ${dns:-unknown}"
+echo "tailnet ip:   ${ip4:-unknown}"
+echo
+echo "Serve T3 Code on the tailnet with: t3-remote"

@@ -197,6 +197,14 @@ def run_container(
         [
             "--name",
             name,
+            # Container name doubles as the Tailscale hostname, so each sandbox
+            # gets a stable, predictable MagicDNS name. Podman defaults the
+            # hostname to the container name but Docker uses the container ID,
+            # so set it explicitly and also export it for the ts-up helper.
+            "--hostname",
+            name,
+            "-e",
+            f"SANDBOXER_HOSTNAME={name}",
         ]
     )
 
@@ -206,6 +214,10 @@ def run_container(
 
     cmd.extend(
         [
+            # --privileged already exposes the host's /dev, including
+            # /dev/net/tun, so tailscaled can use kernel networking. No explicit
+            # --device is needed, and ts-up falls back to userspace networking on
+            # hosts where the device is unavailable.
             "--privileged",
             "--label",
             f"{LABEL_MANAGED}=true",

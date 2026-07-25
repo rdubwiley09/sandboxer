@@ -1,4 +1,5 @@
-# Multi-architecture development container with uv, bun, golang, claude-code, opencode, and herdr
+# Multi-architecture development container with uv, bun, node, golang, claude-code,
+# opencode, herdr, t3 code, and tailscale
 # Supports amd64 and arm64 architectures
 
 FROM ubuntu:24.04
@@ -11,6 +12,8 @@ ARG GO_VERSION=1.23.5
 ENV DEBIAN_FRONTEND=noninteractive
 
 # Install system dependencies in a single layer
+# python3 is required by node-gyp: t3 code depends on node-pty, which ships no
+# linux prebuilds and so compiles from source at install time.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     git \
@@ -23,6 +26,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     jq \
     sudo \
     tmux \
+    iptables \
+    python3 \
     podman \
     fuse-overlayfs \
     uidmap \
@@ -69,6 +74,19 @@ RUN case "${TARGETARCH}" in \
     esac \
     && curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-${GOARCH}.tar.gz" | tar -C /usr/local -xz
 
+# Install Node.js LTS (architecture-aware)
+# Required by t3 code, which needs a real Node runtime (engines: >=24.10) and
+# builds the native node-pty module - bun is not a substitute here.
+RUN NODE_VERSION=$(curl -fsSL https://nodejs.org/dist/index.json | jq -r 'map(select(.lts != false)) | .[0].version') \
+    && case "${TARGETARCH}" in \
+        amd64) NODE_ARCH="x64" ;; \
+        arm64) NODE_ARCH="arm64" ;; \
+        *) NODE_ARCH="x64" ;; \
+    esac \
+    && curl -fsSL "https://nodejs.org/dist/${NODE_VERSION}/node-${NODE_VERSION}-linux-${NODE_ARCH}.tar.gz" \
+        | tar -C /usr/local --strip-components=1 -xz \
+            --exclude=CHANGELOG.md --exclude=LICENSE --exclude=README.md
+
 # Switch to non-root user
 USER developer
 WORKDIR /home/developer
@@ -99,6 +117,15 @@ RUN curl -fsSL --connect-timeout 60 --max-time 300 https://opencode.ai/install |
 # Install herdr (terminal-native agent multiplexer)
 RUN curl -fsSL https://herdr.dev/install.sh | sh
 
+# Install Tailscale
+# There is no systemd here, so the packaged unit is unused - the daemon is
+# started on demand by the ts-up helper installed below.
+RUN curl -fsSL https://tailscale.com/install.sh | sh \
+    && sudo rm -rf /var/lib/apt/lists/*
+
+# Install t3 code (web GUI for coding agents, serves on port 3773)
+RUN sudo npm install -g t3@latest
+
 # Install lazygit (recommended for LazyVim)
 RUN LAZYGIT_VERSION=$(curl -s "https://api.github.com/repos/jesseduffield/lazygit/releases/latest" | grep -Po '"tag_name": "v\K[^"]*') \
     && case "${TARGETARCH:-amd64}" in \
@@ -117,6 +144,13 @@ RUN git clone https://github.com/LazyVim/starter ~/.config/nvim \
 
 # Update bashrc with PATH for interactive shells
 RUN echo 'export PATH="$HOME/.opencode/bin:$HOME/.local/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$HOME/go/bin:/usr/local/go/bin:$PATH"' >> ~/.bashrc
+
+# Install sandbox helper scripts (ts-up, t3-remote)
+# Copied late so editing them does not invalidate the tool install layers above.
+COPY scripts/ /tmp/sandboxer-scripts/
+RUN sudo install -m 755 /tmp/sandboxer-scripts/ts-up /usr/local/bin/ts-up \
+    && sudo install -m 755 /tmp/sandboxer-scripts/t3-remote /usr/local/bin/t3-remote \
+    && sudo rm -rf /tmp/sandboxer-scripts
 
 # Create project mount point and config directories
 RUN mkdir -p /home/developer/project \
